@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultScriptsPath = "/opt/antithesis/test/v1"
-	maxDelay           = 10 * time.Second
+	defaultMaxDelay    = 10 * time.Second
 )
 
 // CommandType represents the type of test command.
@@ -62,7 +62,21 @@ func main() {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("test-arranger", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), `test-arranger - simplified Antithesis test composer
+
+Usage: test-arranger [flags] [path]
+
+Executes test scripts from a directory following the Antithesis test composer
+naming convention (<test_name>/<type>_<command>). If no path is given, uses
+%s.
+
+Flags:
+`, defaultScriptsPath)
+		fs.PrintDefaults()
+	}
 	once := fs.Bool("once", false, "execute each driver once instead of looping randomly")
+	maxDelay := fs.Duration("max-delay", defaultMaxDelay, "maximum delay between commands")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -99,7 +113,7 @@ func run(args []string) error {
 		makeIter = slices.Values
 	}
 
-	return executeTests(suite, makeIter)
+	return executeTests(suite, *maxDelay, makeIter)
 }
 
 // readTests reads all test commands from the given directory and classifies them.
@@ -218,7 +232,7 @@ func randomCommand(cmds []TestCommand) iter.Seq[TestCommand] {
 }
 
 // executeTests runs the test suite according to the execution model.
-func executeTests(suite *TestSuite, makeIter func([]TestCommand) iter.Seq[TestCommand]) error {
+func executeTests(suite *TestSuite, maxDelay time.Duration, makeIter func([]TestCommand) iter.Seq[TestCommand]) error {
 	// Set up signal handling with context
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
