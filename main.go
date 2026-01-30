@@ -1,0 +1,274 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/rand"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	defaultScriptsPath = "/opt/antithesis/test/v1"
+	maxDelay           = 10 * time.Second
+)
+
+// CommandType represents the type of test command.
+type CommandType string
+
+const (
+	CommandTypeFirst           CommandType = "first"
+	CommandTypeParallelDriver  CommandType = "parallel_driver"
+	CommandTypeSerialDriver    CommandType = "serial_driver"
+	CommandTypeSingletonDriver CommandType = "singleton_driver"
+	CommandTypeAnytime         CommandType = "anytime"
+	CommandTypeEventually      CommandType = "eventually"
+	CommandTypeFinally         CommandType = "finally"
+)
+
+// TestCommand represents a single test command to execute.
+type TestCommand struct {
+	Path     string
+	Type     CommandType
+	TestName string
+	Name     string
+}
+
+// TestSuite contains all commands organized by type.
+type TestSuite struct {
+	First      []TestCommand
+	Drivers    []TestCommand // parallel, serial, singleton combined for simplified execution
+	Anytime    []TestCommand
+	Eventually []TestCommand
+	Finally    []TestCommand
+	Unknown    []string // executable files that don't match any known pattern
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	// Determine scripts path
+	var scriptsPath string
+	switch len(args) {
+	case 0:
+		scriptsPath = defaultScriptsPath
+		if _, err := os.Stat(scriptsPath); errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s not found, please provide a path", scriptsPath)
+		}
+	case 1:
+		scriptsPath = args[0]
+	default:
+		return fmt.Errorf("expected one argument, got %d", len(args))
+	}
+
+	suite, err := readTests(scriptsPath)
+	if err != nil {
+		return fmt.Errorf("reading tests: %w", err)
+	}
+
+	fmt.Printf("Loaded %d first, %d driver, %d anytime, %d eventually, %d finally commands from %s\n",
+		len(suite.First), len(suite.Drivers), len(suite.Anytime),
+		len(suite.Eventually), len(suite.Finally), scriptsPath)
+
+	for _, path := range suite.Unknown {
+		fmt.Fprintf(os.Stderr, "Skipping unknown executable: %s\n", path)
+	}
+
+	return executeTests(suite)
+}
+
+// readTests reads all test commands from the given directory and classifies them.
+func readTests(scriptsPath string) (*TestSuite, error) {
+	suite := &TestSuite{}
+
+	err := filepath.WalkDir(scriptsPath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+
+		// Check if executable
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&0111 == 0 {
+			return nil // not executable
+		}
+
+		// Parse the command
+		cmd, err := parseCommand(scriptsPath, path)
+		if err != nil {
+			// Collect executables that don't match any known pattern
+			suite.Unknown = append(suite.Unknown, path)
+			return nil
+		}
+
+		// Classify the command
+		switch cmd.Type {
+		case CommandTypeFirst:
+			suite.First = append(suite.First, cmd)
+		case CommandTypeParallelDriver, CommandTypeSerialDriver, CommandTypeSingletonDriver:
+			suite.Drivers = append(suite.Drivers, cmd)
+		case CommandTypeAnytime:
+			suite.Anytime = append(suite.Anytime, cmd)
+		case CommandTypeEventually:
+			suite.Eventually = append(suite.Eventually, cmd)
+		case CommandTypeFinally:
+			suite.Finally = append(suite.Finally, cmd)
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	return suite, nil
+}
+
+// parseCommand parses a command path and extracts its type and name.
+func parseCommand(basePath, fullPath string) (TestCommand, error) {
+	relPath, err := filepath.Rel(basePath, fullPath)
+	if err != nil {
+		return TestCommand{}, err
+	}
+
+	parts := strings.SplitN(relPath, string(filepath.Separator), 2)
+	if len(parts) != 2 {
+		return TestCommand{}, errors.New("invalid path structure")
+	}
+
+	testName := parts[0]
+	fileName := parts[1]
+
+	// Parse the command type from the filename
+	cmdType, cmdName, err := parseCommandType(fileName)
+	if err != nil {
+		return TestCommand{}, err
+	}
+
+	return TestCommand{
+		Path:     fullPath,
+		Type:     cmdType,
+		TestName: testName,
+		Name:     cmdName,
+	}, nil
+}
+
+// parseCommandType extracts the command type and name from a filename.
+func parseCommandType(fileName string) (CommandType, string, error) {
+	prefixes := []struct {
+		prefix  string
+		cmdType CommandType
+	}{
+		{"first_", CommandTypeFirst},
+		{"parallel_driver_", CommandTypeParallelDriver},
+		{"serial_driver_", CommandTypeSerialDriver},
+		{"singleton_driver_", CommandTypeSingletonDriver},
+		{"anytime_", CommandTypeAnytime},
+		{"eventually_", CommandTypeEventually},
+		{"finally_", CommandTypeFinally},
+	}
+
+	for _, p := range prefixes {
+		if name, ok := strings.CutPrefix(fileName, p.prefix); ok {
+			return p.cmdType, name, nil
+		}
+	}
+
+	return "", "", errors.New("unknown command type")
+}
+
+// executeTests runs the test suite according to the execution model.
+func executeTests(suite *TestSuite) error {
+	// Set up signal handling with context
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	// Check if we're in Antithesis environment
+	if os.Getenv("ANTITHESIS_OUTPUT_DIR") != "" {
+		fmt.Println("ANTITHESIS_OUTPUT_DIR is set, waiting for SIGINT...")
+		<-ctx.Done()
+		return nil
+	}
+
+	runCommand := func(ctx context.Context, cmd TestCommand) <-chan struct{} {
+		fmt.Printf("Running [%s] %s/%s\n", cmd.Type, cmd.TestName, cmd.Name)
+		execCmd := exec.CommandContext(ctx, cmd.Path)
+		execCmd.Stdout = os.Stdout
+		execCmd.Stderr = os.Stderr
+		done := make(chan struct{}, 1)
+		go func() {
+			err := execCmd.Run()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+			}
+			done <- struct{}{}
+		}()
+		return done
+	}
+
+	// We treat anytime like a driver for simplicities sake.
+	drivers := append(suite.Drivers, suite.Anytime...)
+
+	// Execute first commands
+	for _, cmd := range suite.First {
+		select {
+		case <-runCommand(ctx, cmd):
+			// Nothing to do
+		case <-ctx.Done():
+			goto finally
+		}
+	}
+
+	// Execute commands in a loop until SIGINT.
+	if len(drivers) == 0 {
+		<-ctx.Done()
+	} else {
+		for {
+			delay := time.Duration(rand.Int63n(int64(maxDelay)))
+
+			select {
+			case <-time.After(delay):
+				// Nothing to do
+			case <-ctx.Done():
+				goto finally
+			}
+
+			// Select a random driver command and execute it
+			cmd := drivers[rand.Intn(len(drivers))]
+			select {
+			case <-runCommand(ctx, cmd):
+				// Nothing to do
+			case <-ctx.Done():
+				goto finally
+			}
+		}
+	}
+
+finally:
+	// Deregister the handler so second SIGINT kills immediately
+	stop()
+
+	// Run finally scripts
+	for _, cmd := range suite.Finally {
+		<-runCommand(context.Background(), cmd)
+	}
+
+	return nil
+}
