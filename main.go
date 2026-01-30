@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
+	"iter"
 	"math/rand"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,18 +61,24 @@ func main() {
 }
 
 func run(args []string) error {
+	fs := flag.NewFlagSet("test-arranger", flag.ContinueOnError)
+	once := fs.Bool("once", false, "execute each driver once instead of looping randomly")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
 	// Determine scripts path
 	var scriptsPath string
-	switch len(args) {
+	switch fs.NArg() {
 	case 0:
 		scriptsPath = defaultScriptsPath
 		if _, err := os.Stat(scriptsPath); errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%s not found, please provide a path", scriptsPath)
 		}
 	case 1:
-		scriptsPath = args[0]
+		scriptsPath = fs.Arg(0)
 	default:
-		return fmt.Errorf("expected one argument, got %d", len(args))
+		return fmt.Errorf("expected one argument, got %d", fs.NArg())
 	}
 
 	suite, err := readTests(scriptsPath)
@@ -85,7 +94,12 @@ func run(args []string) error {
 		fmt.Fprintf(os.Stderr, "Skipping unknown executable: %s\n", path)
 	}
 
-	return executeTests(suite)
+	makeIter := randomCommand
+	if *once {
+		makeIter = slices.Values
+	}
+
+	return executeTests(suite, makeIter)
 }
 
 // readTests reads all test commands from the given directory and classifies them.
@@ -194,8 +208,17 @@ func parseCommandType(fileName string) (CommandType, string, error) {
 	return "", "", errors.New("unknown command type")
 }
 
+func randomCommand(cmds []TestCommand) iter.Seq[TestCommand] {
+	return func(yield func(TestCommand) bool) {
+		n := rand.Intn(len(cmds))
+		if !yield(cmds[n]) {
+			return
+		}
+	}
+}
+
 // executeTests runs the test suite according to the execution model.
-func executeTests(suite *TestSuite) error {
+func executeTests(suite *TestSuite, makeIter func([]TestCommand) iter.Seq[TestCommand]) error {
 	// Set up signal handling with context
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -240,7 +263,7 @@ func executeTests(suite *TestSuite) error {
 	if len(drivers) == 0 {
 		<-ctx.Done()
 	} else {
-		for {
+		for cmd := range makeIter(drivers) {
 			delay := time.Duration(rand.Int63n(int64(maxDelay)))
 
 			select {
@@ -250,8 +273,6 @@ func executeTests(suite *TestSuite) error {
 				goto finally
 			}
 
-			// Select a random driver command and execute it
-			cmd := drivers[rand.Intn(len(drivers))]
 			select {
 			case <-runCommand(ctx, cmd):
 				// Nothing to do
