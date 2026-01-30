@@ -77,6 +77,7 @@ Flags:
 	}
 	once := fs.Bool("once", false, "execute each driver once instead of looping randomly")
 	maxDelay := fs.Duration("max-delay", defaultMaxDelay, "maximum delay between commands")
+	emitSetupComplete := fs.Bool("emit-setup-complete", true, "emit setup complete event")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -106,6 +107,21 @@ Flags:
 
 	for _, path := range suite.Unknown {
 		fmt.Fprintf(os.Stderr, "Skipping unknown executable: %s\n", path)
+	}
+
+	// Check if we're in Antithesis environment
+	if output := os.Getenv("ANTITHESIS_OUTPUT_DIR"); output != "" {
+		fmt.Println("ANTITHESIS_OUTPUT_DIR is set, waiting for SIGINT...")
+		if *emitSetupComplete {
+			fmt.Println("Emitting setup_complete")
+			path := filepath.Join(output, "sdk.jsonl")
+			message := []byte(`{"antithesis_setup": { "status": "complete", "details": "test-arranger" }}`)
+			if err := os.WriteFile(path, message, 0666); err != nil {
+				return err
+			}
+		}
+
+		select {}
 	}
 
 	makeIter := randomCommand
@@ -236,13 +252,6 @@ func executeTests(suite *TestSuite, maxDelay time.Duration, makeIter func([]Test
 	// Set up signal handling with context
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-
-	// Check if we're in Antithesis environment
-	if os.Getenv("ANTITHESIS_OUTPUT_DIR") != "" {
-		fmt.Println("ANTITHESIS_OUTPUT_DIR is set, waiting for SIGINT...")
-		<-ctx.Done()
-		return nil
-	}
 
 	runCommand := func(ctx context.Context, cmd TestCommand) <-chan struct{} {
 		fmt.Printf("Running [%s] %s/%s\n", cmd.Type, cmd.TestName, cmd.Name)
